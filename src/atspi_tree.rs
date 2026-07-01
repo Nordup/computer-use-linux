@@ -121,7 +121,7 @@ pub async fn snapshot_tree(
     window_title: Option<&str>,
     max_nodes: usize,
     max_depth: u32,
-) -> Result<Vec<AccessibilityNode>> {
+) -> Result<(Vec<AccessibilityNode>, bool)> {
     let conn = connect().await?;
     let roots = registry_children(&conn).await?;
     let selected_roots =
@@ -132,14 +132,18 @@ pub async fn snapshot_tree(
     // under the same application root, so an app-scoped BFS splits the budget across
     // every window and the target window's own controls can fall outside the cap.
     // Falls back to the app-scoped roots when no title is available or no frame
-    // matches (never regresses the single-window / no-target cases).
-    let bfs_roots = match window_title.map(str::trim).filter(|title| !title.is_empty()) {
-        Some(title) => match select_window_frame(&conn, &selected_roots, title).await {
-            Some(frame) => vec![frame],
-            None => selected_roots,
-        },
-        None => selected_roots,
-    };
+    // matches (never regresses the single-window / no-target cases). `window_scoped`
+    // is true ONLY when we narrowed to one window frame; the caller gates the
+    // window-relative -> screen bounds translation on it, since that calibration is
+    // valid only for a single scoped window, not the app-scoped multi-frame fallback.
+    let (bfs_roots, window_scoped) =
+        match window_title.map(str::trim).filter(|title| !title.is_empty()) {
+            Some(title) => match select_window_frame(&conn, &selected_roots, title).await {
+                Some(frame) => (vec![frame], true),
+                None => (selected_roots, false),
+            },
+            None => (selected_roots, false),
+        };
     let mut nodes = Vec::new();
     let mut queue = VecDeque::new();
 
@@ -169,7 +173,7 @@ pub async fn snapshot_tree(
         }
     }
 
-    Ok(nodes)
+    Ok((nodes, window_scoped))
 }
 
 pub async fn perform_action(
@@ -397,7 +401,13 @@ async fn select_window_frame(
         return None;
     }
 
-    // 1. Match on the frame's a11y name against the window title.
+    // 1. Match on the frame's a11y name against the window title. Collect ALL matches
+    //    so a title that is a substring of another window's title (e.g. "Doc" vs
+    //    "Doc — copy") can't silently pick the wrong window. Exactly one match wins.
+    //    If several match, prefer the active (focused) one; if the match stays
+    //    ambiguous (multiple matches, none active), return None and keep the
+    //    app-scoped roots rather than guess the wrong window.
+    let mut name_matches: Vec<ObjectRefOwned> = Vec::new();
     for frame in &frames {
         let Ok(proxy) = open_accessible(conn, frame).await else {
             continue;
@@ -405,11 +415,29 @@ async fn select_window_frame(
         let name = proxy.name().await.unwrap_or_default();
         let name = name.trim().to_ascii_lowercase();
         if !name.is_empty() && (name.contains(&needle) || needle.contains(name.as_str())) {
-            return Some(frame.clone());
+            name_matches.push(frame.clone());
         }
     }
+    if name_matches.len() == 1 {
+        return Some(name_matches.remove(0));
+    }
+    if name_matches.len() > 1 {
+        for frame in &name_matches {
+            let Ok(proxy) = open_accessible(conn, frame).await else {
+                continue;
+            };
+            if proxy
+                .get_state()
+                .await
+                .is_ok_and(|states| states.contains(atspi::State::Active))
+            {
+                return Some(frame.clone());
+            }
+        }
+        return None;
+    }
 
-    // 2. Fall back to the active (focused) window's frame.
+    // 2. No name match at all -> fall back to the active (focused) window's frame.
     for frame in &frames {
         let Ok(proxy) = open_accessible(conn, frame).await else {
             continue;

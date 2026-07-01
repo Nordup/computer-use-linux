@@ -280,17 +280,23 @@ impl ComputerUseLinux {
                     .as_ref()
                     .and_then(|window| window.title.as_deref());
                 match snapshot_tree(app_filter.as_deref(), target_pid, window_title, max_nodes, max_depth).await {
-                    Ok(mut nodes) => {
+                    Ok((mut nodes, window_scoped)) => {
                         // AT-SPI reports extents as CoordType::Screen, but on Wayland many
                         // toolkits (Firefox, GTK web content) can't learn their global
                         // position and report them relative to the window origin (the frame
-                        // node sits at 0,0 even for a window at screen 1920,32). When a target
-                        // window was resolved, self-calibrate every node by (compositor_origin
-                        // − atspi_frame_origin) so semantic element_index/role/name clicks land
-                        // on the real screen pixel. Apps already reporting true screen coords
-                        // calibrate to a zero delta (no-op). Runs before compaction/caching so
-                        // the cached bounds used by later semantic clicks are screen coords.
-                        translate_bounds_to_screen(&mut nodes, window_context.as_ref());
+                        // node sits at 0,0 even for a window at screen 1920,32). When we
+                        // narrowed to a single window frame, self-calibrate every node by
+                        // (compositor_origin − atspi_frame_origin) so semantic
+                        // element_index/role/name clicks land on the real screen pixel. Apps
+                        // already reporting true screen coords calibrate to a zero delta
+                        // (no-op). Gated on window_scoped: in the app-scoped fallback the
+                        // shallowest-bounds node may be the wrong frame, so translating there
+                        // would shift clicks to a wrong position. Runs before compaction/
+                        // caching so the cached bounds used by later semantic clicks are
+                        // screen coords.
+                        if window_scoped {
+                            translate_bounds_to_screen(&mut nodes, window_context.as_ref());
+                        }
                         let raw_count = nodes.len();
                         (compact_accessibility_tree(nodes), raw_count, None)
                     }

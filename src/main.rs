@@ -55,7 +55,7 @@ async fn main() -> Result<()> {
         }
         Some("state") => {
             let app_name_or_bundle_identifier = std::env::args().nth(2);
-            let nodes =
+            let (nodes, _window_scoped) =
                 atspi_tree::snapshot_tree(app_name_or_bundle_identifier.as_deref(), None, None, 120, 12)
                     .await?;
             println!(

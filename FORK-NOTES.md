@@ -18,6 +18,8 @@ All changes are in `src/server.rs`, `src/atspi_tree.rs`, `src/main.rs`. Each is 
 
 5. **`get_app_state` returns no screenshot by default** — `get_app_state` is the mandated first call every turn; returning a screenshot *for free* keeps agents in the look-and-pixel-click habit and pulls them off the tree. Now it returns just the (scoped, screen-coordinate) tree; screenshots are opt-in via `include_screenshot: true` or the `screenshot` tool. This is **non-restrictive** — it never refuses a call, it just changes a default.
 
+**Hardening (post-review):** the bounds translation (4) only fires when `snapshot_tree` actually narrowed to a single window frame (`window_scoped`) — in the app-scoped fallback the shallowest-bounds node could be a different frame, so translating there would move clicks to the wrong place. And `select_window_frame` (3) collects *all* title matches and disambiguates by the active frame, so a title that is a substring of another window's ("Doc" vs "Doc — copy") can't silently pick the wrong window. Verified live: semantic clicks land on a **right-monitor** window (`dx=1920` offset) and on a GTK app that reports true screen coords (`window_scoped=false`, no translation needed).
+
 ## Tests
 
 Both are self-contained Python integration tests that drive the MCP server over stdio (`initialize` → `notifications/initialized` → `tools/call`). Red against the stock binary, green with the fixes.
