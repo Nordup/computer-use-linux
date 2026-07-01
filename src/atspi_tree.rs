@@ -118,6 +118,7 @@ pub async fn list_accessible_apps(limit: usize) -> Result<Vec<AccessibleAppSumma
 pub async fn snapshot_tree(
     app_name_or_bundle_identifier: Option<&str>,
     target_pid: Option<u32>,
+    window_title: Option<&str>,
     max_nodes: usize,
     max_depth: u32,
 ) -> Result<Vec<AccessibilityNode>> {
@@ -125,10 +126,24 @@ pub async fn snapshot_tree(
     let roots = registry_children(&conn).await?;
     let selected_roots =
         select_roots(&conn, roots, app_name_or_bundle_identifier, target_pid).await;
+    // When the caller targets a specific window, narrow the app-scoped roots to the
+    // single top-level frame for that window so the whole node budget descends into
+    // it. A multi-window app (e.g. two Firefox windows) exposes one frame per window
+    // under the same application root, so an app-scoped BFS splits the budget across
+    // every window and the target window's own controls can fall outside the cap.
+    // Falls back to the app-scoped roots when no title is available or no frame
+    // matches (never regresses the single-window / no-target cases).
+    let bfs_roots = match window_title.map(str::trim).filter(|title| !title.is_empty()) {
+        Some(title) => match select_window_frame(&conn, &selected_roots, title).await {
+            Some(frame) => vec![frame],
+            None => selected_roots,
+        },
+        None => selected_roots,
+    };
     let mut nodes = Vec::new();
     let mut queue = VecDeque::new();
 
-    for object_ref in selected_roots {
+    for object_ref in bfs_roots {
         queue.push_back((object_ref, 0_u32, None));
     }
 
@@ -325,6 +340,90 @@ async fn select_roots(
     }
 
     selected
+}
+
+/// Narrow app-scoped AT-SPI roots to the single top-level window frame that
+/// matches `window_title`.
+///
+/// An application root exposes one `frame` child per open window, each frame's
+/// a11y name mirroring that window's title. Given the resolved compositor window
+/// title we pick the matching frame so `snapshot_tree` descends into just that
+/// window. Matching is case-insensitive and bidirectionally substring-based,
+/// which absorbs the "<page> — Mozilla Firefox"-style suffix differences between
+/// the compositor title and the a11y name. When no name matches we fall back to
+/// the frame carrying the `active` state (the focused window), and return `None`
+/// if neither is found so the caller keeps the app-scoped roots.
+async fn select_window_frame(
+    conn: &AccessibilityConnection,
+    roots: &[ObjectRefOwned],
+    window_title: &str,
+) -> Option<ObjectRefOwned> {
+    let needle = window_title.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+
+    // Collect candidate top-level frames: a selected root that is itself a frame,
+    // otherwise the frame children of an application root.
+    let mut frames: Vec<ObjectRefOwned> = Vec::new();
+    for root in roots {
+        let Ok(proxy) = open_accessible(conn, root).await else {
+            continue;
+        };
+        if proxy
+            .get_role_name()
+            .await
+            .is_ok_and(|role| role.eq_ignore_ascii_case("frame"))
+        {
+            frames.push(root.clone());
+            continue;
+        }
+        let children = proxy.get_children().await.unwrap_or_default();
+        for child in children {
+            let Ok(child_proxy) = open_accessible(conn, &child).await else {
+                continue;
+            };
+            if child_proxy
+                .get_role_name()
+                .await
+                .is_ok_and(|role| role.eq_ignore_ascii_case("frame"))
+            {
+                frames.push(child);
+            }
+        }
+    }
+
+    if frames.is_empty() {
+        return None;
+    }
+
+    // 1. Match on the frame's a11y name against the window title.
+    for frame in &frames {
+        let Ok(proxy) = open_accessible(conn, frame).await else {
+            continue;
+        };
+        let name = proxy.name().await.unwrap_or_default();
+        let name = name.trim().to_ascii_lowercase();
+        if !name.is_empty() && (name.contains(&needle) || needle.contains(name.as_str())) {
+            return Some(frame.clone());
+        }
+    }
+
+    // 2. Fall back to the active (focused) window's frame.
+    for frame in &frames {
+        let Ok(proxy) = open_accessible(conn, frame).await else {
+            continue;
+        };
+        if proxy
+            .get_state()
+            .await
+            .is_ok_and(|states| states.contains(atspi::State::Active))
+        {
+            return Some(frame.clone());
+        }
+    }
+
+    None
 }
 
 async fn root_matches(

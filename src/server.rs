@@ -243,9 +243,21 @@ impl ComputerUseLinux {
         let diagnostics = doctor_report();
         let (window_context, window_error, window_permissions_hint) =
             self.resolve_window_context(&params).await;
-        let max_nodes = params.max_nodes.unwrap_or(120).clamp(1, 500);
-        let max_depth = params.max_depth.unwrap_or(12).min(12);
-        let include_screenshot = params.include_screenshot.unwrap_or(true);
+        let max_nodes = params.max_nodes.unwrap_or(300).clamp(1, 500);
+        // Interactive controls in real GTK4/Qt apps nest deep (e.g. gnome-calculator's
+        // keypad buttons are at AT-SPI depth 16); a depth-12 cap surfaced only shallow
+        // chrome (window title, Backspace) and hid the actual actionable elements, which
+        // is why semantic role/name clicking never had a node to target. Raise the
+        // default and cap now that the tree is scoped to a single app (see
+        // resolve_accessibility_app_filter) so the payload stays bounded.
+        let max_depth = params.max_depth.unwrap_or(20).min(30);
+        // Default to NO screenshot. get_app_state is the mandated first call every turn;
+        // returning a picture for free keeps agents in the look-and-pixel-click habit and
+        // pulls them away from the accessibility tree. Handing back just the scoped,
+        // screen-coordinate tree makes element_index/role/name targeting the path of least
+        // resistance. Callers that truly need pixels can pass include_screenshot:true or
+        // use the screenshot tool.
+        let include_screenshot = params.include_screenshot.unwrap_or(false);
         let screenshot_options = params.screenshot_options();
         let app_filter = self
             .resolve_accessibility_app_filter(&params, window_context.as_ref())
@@ -263,9 +275,22 @@ impl ComputerUseLinux {
         };
         let (accessibility_tree, accessibility_tree_raw_count, accessibility_error) =
             if diagnostics.readiness.can_build_accessibility_tree {
-                let target_pid = window_context.as_ref().and_then(|window| window.pid);
-                match snapshot_tree(app_filter.as_deref(), target_pid, max_nodes, max_depth).await {
-                    Ok(nodes) => {
+                let target_pid = window_context.as_ref().and_then(|window| window.pid).or(params.pid);
+                let window_title = window_context
+                    .as_ref()
+                    .and_then(|window| window.title.as_deref());
+                match snapshot_tree(app_filter.as_deref(), target_pid, window_title, max_nodes, max_depth).await {
+                    Ok(mut nodes) => {
+                        // AT-SPI reports extents as CoordType::Screen, but on Wayland many
+                        // toolkits (Firefox, GTK web content) can't learn their global
+                        // position and report them relative to the window origin (the frame
+                        // node sits at 0,0 even for a window at screen 1920,32). When a target
+                        // window was resolved, self-calibrate every node by (compositor_origin
+                        // − atspi_frame_origin) so semantic element_index/role/name clicks land
+                        // on the real screen pixel. Apps already reporting true screen coords
+                        // calibrate to a zero delta (no-op). Runs before compaction/caching so
+                        // the cached bounds used by later semantic clicks are screen coords.
+                        translate_bounds_to_screen(&mut nodes, window_context.as_ref());
                         let raw_count = nodes.len();
                         (compact_accessibility_tree(nodes), raw_count, None)
                     }
@@ -1758,7 +1783,18 @@ impl ComputerUseLinux {
         }
 
         let target_pid = window_context.and_then(|window| window.pid).or(params.pid);
-        let candidates = accessibility_filter_candidates(window_context);
+        let mut candidates = accessibility_filter_candidates(window_context);
+        // Fallback scoping: when the compositor window backend can't resolve the
+        // requested window (common on GNOME Wayland, where a GTK4 app's wm_class is
+        // reported as its app-id form e.g. "org.gnome.Calculator", or when no window
+        // matches), `candidates` is empty and `snapshot_tree` would traverse the whole
+        // AT-SPI registry root (every app). Feed the caller's raw selectors as AT-SPI
+        // needles so the snapshot stays scoped to the requested app. `push_candidate`
+        // trims + de-duplicates, and these are appended after any window-derived
+        // candidates, so the resolved-window ordering (and existing tests) is unchanged.
+        push_candidate(&mut candidates, params.wm_class.as_deref());
+        push_candidate(&mut candidates, params.app_id.as_deref());
+        push_candidate(&mut candidates, params.title.as_deref());
 
         if let Some(target_pid) = target_pid {
             if let Ok(apps) = list_accessible_apps(200).await {
@@ -2237,6 +2273,44 @@ fn bounds_center(bounds: &Bounds) -> Option<(i32, i32)> {
         bounds.x.checked_add(bounds.width / 2)?,
         bounds.y.checked_add(bounds.height / 2)?,
     ))
+}
+
+/// Convert AT-SPI node bounds from window-relative to true screen coordinates.
+///
+/// AT-SPI extents are requested as `CoordType::Screen`, but on Wayland toolkits
+/// that can't learn their global position (Firefox, GTK web content) report them
+/// relative to the window origin — the top-level frame node sits at (0,0) even
+/// when the window is at screen (1920,32). Given the resolved compositor window
+/// origin, shift every node by (window_origin − frame_origin) so semantic clicks
+/// hit the real pixel. Native/X11 apps that already report true screen coords
+/// yield a zero delta and are left untouched.
+fn translate_bounds_to_screen(nodes: &mut [AccessibilityNode], window: Option<&WindowInfo>) {
+    let Some(window) = window else { return };
+    let Some(win_bounds) = window.bounds.as_ref() else {
+        return;
+    };
+    let (Some(win_x), Some(win_y)) = (win_bounds.x, win_bounds.y) else {
+        return;
+    };
+    // Frame = shallowest node that carries bounds (the BFS root when window-scoped).
+    let Some((_, frame_x, frame_y)) = nodes
+        .iter()
+        .filter_map(|n| n.bounds.as_ref().map(|b| (n.depth, b.x, b.y)))
+        .min_by_key(|(depth, _, _)| *depth)
+    else {
+        return;
+    };
+    let dx = win_x - frame_x;
+    let dy = win_y - frame_y;
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    for node in nodes.iter_mut() {
+        if let Some(b) = node.bounds.as_mut() {
+            b.x = b.x.saturating_add(dx);
+            b.y = b.y.saturating_add(dy);
+        }
+    }
 }
 
 fn compact_accessibility_tree(nodes: Vec<AccessibilityNode>) -> Vec<AccessibilityNode> {
