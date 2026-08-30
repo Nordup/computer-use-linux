@@ -5,11 +5,14 @@ use atspi::{
         accessible::{AccessibleProxy, ObjectRefExt},
         proxy_ext::ProxyExt,
     },
-    AccessibilityConnection, CoordType, ObjectRef, ObjectRefOwned, StateSet,
+    CoordType, ObjectRef, ObjectRefOwned, StateSet,
 };
+use atspi_connection::AccessibilityConnection;
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::time::Duration;
+use tokio::time::timeout;
 use zbus::{
     fdo::DBusProxy,
     names::{BusName, UniqueName},
@@ -99,6 +102,7 @@ pub enum ValueSetInvocation {
 
 const MAX_TEXT_READBACK_CHARS: i32 = 4096;
 const MAX_TEXT_SELECTIONS: i32 = 8;
+const ROOT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub async fn list_accessible_apps(limit: usize) -> Result<Vec<AccessibleAppSummary>> {
     let conn = connect().await?;
@@ -302,29 +306,35 @@ async fn select_roots(
     let mut remaining = roots;
 
     if let Some(target_pid) = target_pid {
-        let mut pid_and_filter_matches = Vec::new();
         let mut pid_matches = Vec::new();
         let mut non_pid_matches = Vec::new();
 
-        for object_ref in remaining {
-            if object_ref_pid(dbus.as_ref(), &object_ref).await == Some(target_pid) {
-                if let Some(needle) = needle.as_deref() {
-                    if root_matches(conn, &object_ref, needle).await {
-                        pid_and_filter_matches.push(object_ref);
-                    } else {
-                        pid_matches.push(object_ref);
-                    }
-                } else {
-                    pid_matches.push(object_ref);
-                }
+        let pid_results = futures_util::future::join_all(remaining.into_iter().map(
+            |object_ref| async {
+                let pid = timeout(
+                    ROOT_PROBE_TIMEOUT,
+                    object_ref_pid(dbus.as_ref(), &object_ref),
+                )
+                .await
+                .ok()
+                .flatten();
+                (object_ref, pid)
+            },
+        ))
+        .await;
+
+        for (object_ref, pid) in pid_results {
+            if pid == Some(target_pid) {
+                pid_matches.push(object_ref);
             } else {
                 non_pid_matches.push(object_ref);
             }
         }
 
-        if !pid_and_filter_matches.is_empty() {
-            return pid_and_filter_matches;
-        }
+        // A compositor PID is an exact process identity and is stronger than a
+        // human-facing title/class filter. Avoid probing that matching root here:
+        // one stale AT-SPI property used by root_matches can otherwise block the
+        // entire get_app_state call before traversal even begins.
         if !pid_matches.is_empty() {
             return pid_matches;
         }
@@ -337,8 +347,20 @@ async fn select_roots(
     };
 
     let mut selected = Vec::new();
-    for object_ref in remaining {
-        if root_matches(conn, &object_ref, needle).await {
+    let match_results = futures_util::future::join_all(remaining.into_iter().map(
+        |object_ref| async {
+            let matched = timeout(
+                ROOT_PROBE_TIMEOUT,
+                root_matches(conn, &object_ref, needle),
+            )
+            .await
+            .unwrap_or(false);
+            (object_ref, matched)
+        },
+    ))
+    .await;
+    for (object_ref, matched) in match_results {
+        if matched {
             selected.push(object_ref);
         }
     }

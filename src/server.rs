@@ -46,6 +46,7 @@ use tokio::{
 use zbus::{Connection as ZbusConnection, Proxy as ZbusProxy};
 
 const YDOTOOL_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCESSIBILITY_TREE_TIMEOUT: Duration = Duration::from_secs(6);
 const YDOTOOL_TYPE_CHARS_PER_SECOND: u64 = 20;
 const KDE_CLIPBOARD_DBUS_TIMEOUT: Duration = Duration::from_secs(3);
 const KDE_KLIPPER_SERVICE: &str = "org.kde.klipper";
@@ -279,7 +280,18 @@ impl ComputerUseLinux {
                 let window_title = window_context
                     .as_ref()
                     .and_then(|window| window.title.as_deref());
-                match snapshot_tree(app_filter.as_deref(), target_pid, window_title, max_nodes, max_depth).await {
+                match accessibility_operation_with_timeout(
+                    snapshot_tree(
+                        app_filter.as_deref(),
+                        target_pid,
+                        window_title,
+                        max_nodes,
+                        max_depth,
+                    ),
+                    ACCESSIBILITY_TREE_TIMEOUT,
+                )
+                .await
+                {
                     Ok((mut nodes, window_scoped)) => {
                         // AT-SPI reports extents as CoordType::Screen, but on Wayland many
                         // toolkits (Firefox, GTK web content) can't learn their global
@@ -1788,7 +1800,6 @@ impl ComputerUseLinux {
             return Some(explicit.to_string());
         }
 
-        let target_pid = window_context.and_then(|window| window.pid).or(params.pid);
         let mut candidates = accessibility_filter_candidates(window_context);
         // Fallback scoping: when the compositor window backend can't resolve the
         // requested window (common on GNOME Wayland, where a GTK4 app's wm_class is
@@ -1802,16 +1813,11 @@ impl ComputerUseLinux {
         push_candidate(&mut candidates, params.app_id.as_deref());
         push_candidate(&mut candidates, params.title.as_deref());
 
-        if let Some(target_pid) = target_pid {
-            if let Ok(apps) = list_accessible_apps(200).await {
-                if let Some(object_ref) =
-                    select_accessibility_object_ref(&apps, target_pid, &candidates)
-                {
-                    return Some(object_ref);
-                }
-            }
-        }
-
+        // Do not enumerate every AT-SPI application merely to turn a compositor PID
+        // back into an AT-SPI object reference. snapshot_tree already accepts the PID
+        // and resolves it directly against registry roots. The extra enumeration made
+        // get_app_state wait on unrelated stale application objects before it could
+        // inspect the requested window (especially visible with Firefox).
         candidates.into_iter().next()
     }
 
@@ -2319,6 +2325,21 @@ fn translate_bounds_to_screen(nodes: &mut [AccessibilityNode], window: Option<&W
     }
 }
 
+async fn accessibility_operation_with_timeout<F, T>(
+    operation: F,
+    timeout_duration: Duration,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    timeout(timeout_duration, operation).await.map_err(|_| {
+        anyhow::anyhow!(
+            "AT-SPI tree extraction timed out after {} seconds; the target application may expose an unresponsive or stale accessibility object",
+            timeout_duration.as_secs()
+        )
+    })?
+}
+
 fn compact_accessibility_tree(nodes: Vec<AccessibilityNode>) -> Vec<AccessibilityNode> {
     if nodes.is_empty() {
         return nodes;
@@ -2413,43 +2434,14 @@ fn is_sentinel_or_missing_bounds(bounds: Option<&Bounds>) -> bool {
     bounds.is_none()
 }
 
-fn select_accessibility_object_ref(
-    apps: &[AccessibleAppSummary],
-    target_pid: u32,
-    candidates: &[String],
-) -> Option<String> {
-    let mut pid_matches = apps.iter().filter(|app| app.pid == Some(target_pid));
-    let first = pid_matches.next()?;
-    let second = pid_matches.next();
-
-    if second.is_none() {
-        return Some(first.object_ref.clone());
-    }
-
-    let lowered_candidates = candidates
-        .iter()
-        .map(|candidate| candidate.to_ascii_lowercase())
-        .collect::<Vec<_>>();
-
-    apps.iter()
-        .filter(|app| app.pid == Some(target_pid))
-        .find(|app| {
-            let name = app.name.as_deref().unwrap_or_default().to_ascii_lowercase();
-            lowered_candidates
-                .iter()
-                .any(|candidate| !candidate.is_empty() && name.contains(candidate))
-        })
-        .map(|app| app.object_ref.clone())
-        .or_else(|| Some(first.object_ref.clone()))
-}
-
 fn accessibility_filter_candidates(window_context: Option<&WindowInfo>) -> Vec<String> {
     let Some(window) = window_context else {
         return Vec::new();
     };
 
     let mut candidates = Vec::new();
-    push_candidate(&mut candidates, window.title.as_deref());
+    // Stable application identity is a better AT-SPI root key than a mutable
+    // document/page title (for example, Firefox's current tab title).
     push_candidate(&mut candidates, window.wm_class.as_deref());
 
     if let Some(app_id) = trimmed_nonempty(window.app_id.as_deref()) {
@@ -2465,6 +2457,7 @@ fn accessibility_filter_candidates(window_context: Option<&WindowInfo>) -> Vec<S
             }
         }
     }
+    push_candidate(&mut candidates, window.title.as_deref());
 
     candidates
 }
@@ -3217,6 +3210,18 @@ mod tests {
     use crate::atspi_tree::{AccessibilityAction, Bounds};
     use crate::windows::{WindowBounds, GNOME_SHELL_EXTENSION_BACKEND};
 
+    #[tokio::test]
+    async fn accessibility_operation_times_out_instead_of_hanging() {
+        let result = accessibility_operation_with_timeout(
+            std::future::pending::<Result<()>>(),
+            Duration::from_millis(10),
+        )
+        .await;
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("AT-SPI tree extraction timed out"));
+    }
+
     fn node(index: u32, bounds: Option<Bounds>) -> AccessibilityNode {
         node_with_actions(index, bounds, Vec::new())
     }
@@ -3435,7 +3440,7 @@ mod tests {
     }
 
     #[test]
-    fn accessibility_filter_candidates_prefer_title_and_skip_synthetic_app_id() {
+    fn accessibility_filter_candidates_prefer_stable_app_identity_and_skip_synthetic_app_id() {
         let window = window_info(
             42,
             Some("CU ATSPI GTK Test"),
@@ -3449,44 +3454,10 @@ mod tests {
         assert_eq!(
             candidates,
             vec![
-                "CU ATSPI GTK Test".to_string(),
                 "cu_atspi_gtk_test.py".to_string(),
+                "CU ATSPI GTK Test".to_string(),
             ]
         );
-    }
-
-    #[test]
-    fn select_accessibility_object_ref_prefers_exact_pid_match() {
-        let apps = vec![
-            AccessibleAppSummary {
-                object_ref: ":1.31/org/a11y/atspi/accessible/root".to_string(),
-                name: Some("electron".to_string()),
-                pid: Some(2774076),
-                role: "application".to_string(),
-                child_count: 1,
-                bounds: None,
-            },
-            AccessibleAppSummary {
-                object_ref: ":1.64/org/a11y/atspi/accessible/root".to_string(),
-                name: Some("cu_atspi_gtk_test.py".to_string()),
-                pid: Some(2914326),
-                role: "application".to_string(),
-                child_count: 1,
-                bounds: None,
-            },
-        ];
-
-        let object_ref = select_accessibility_object_ref(
-            &apps,
-            2914326,
-            &[
-                "CU ATSPI GTK Test".to_string(),
-                "cu_atspi_gtk_test.py".to_string(),
-            ],
-        )
-        .unwrap();
-
-        assert_eq!(object_ref, ":1.64/org/a11y/atspi/accessible/root");
     }
 
     #[test]
